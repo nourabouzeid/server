@@ -1446,8 +1446,12 @@ static int search_all_layers(MHNSW_param *p, const FVector *target, float thresh
 
     visited.flush();
 
+    float prev_layer_best = FLT_MAX;
+
     for(int l = static_cast<int>(cur.node->max_layer); l >= 0 ; --l) 
     {
+      float best_in_layer = FLT_MAX;
+
       Neighborhood &neighbors= cur.node->neighbors[l];
       FVectorNode **links= neighbors.links, **end= links + neighbors.num;
       for (; links < end; links+= 8)
@@ -1467,6 +1471,8 @@ static int search_all_layers(MHNSW_param *p, const FVector *target, float thresh
             Visited *v= visited.create(links[i], links[i]->distance_to(target));
             if (v->distance_to_target <= threshold)
               continue;
+
+            best_in_layer = std::min(best_in_layer, v->distance_to_target);
             p->acc.diameter= std::max(p->acc.diameter, v->distance_to_target);
             candidates.safe_push(v);
             best.push(v);
@@ -1482,6 +1488,7 @@ static int search_all_layers(MHNSW_param *p, const FVector *target, float thresh
             if (v->distance_to_target < furthest_best)
             {
               candidates.safe_push(v);
+              best_in_layer = std::min(best_in_layer, v->distance_to_target);
               if (v->distance_to_target < best.top()->distance_to_target)
               {
                 best.replace_top(v);
@@ -1491,6 +1498,9 @@ static int search_all_layers(MHNSW_param *p, const FVector *target, float thresh
           }
         }
       }
+      if (best_in_layer >= prev_layer_best)
+        break;
+      prev_layer_best = best_in_layer;
     }
   }
   if (ef > 1 && visited.count > est_size)
