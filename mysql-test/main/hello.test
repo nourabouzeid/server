@@ -1,0 +1,5 @@
+--echo #
+--echo # Bug #38922: Cosmetic CLI "stage done" output bug on REPAIR TABLE
+--echo #
+CREATE OR REPLACE TABLE test.t1 ENGINE = CONNECT TABLE_TYPE = MYSQL CONNECTION=[...]
+use test;

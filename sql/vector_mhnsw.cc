@@ -1404,6 +1404,110 @@ static int search_layer(MHNSW_param *p, const FVector *target, float threshold,
   return 0;
 }
 
+static int search_all_layers(MHNSW_param *p, const FVector *target, float threshold,
+                        uint result_size, Neighborhood *inout, bool construction)
+{
+  DBUG_ASSERT(inout->num > 0);
+
+  MEM_ROOT * const root= p->graph->in_use->mem_root;
+  Queue<Visited> candidates, best;
+  bool skip_deleted;
+  uint ef= result_size;
+  const float generosity= 1.1f + p->ctx->M/500.0f;
+
+  // WARNING! heuristic here
+  const double est_heuristic= 8 * std::sqrt(p->ctx->max_neighbors(0)) * p->layer;
+  double est_size= est_heuristic * std::pow(ef, p->acc.ef_power);
+  est_size= std::min(est_size, p->max_est_size);
+  VisitedSet visited(root, static_cast<uint>(est_size));
+
+  candidates.init(max_ef, false, Visited::cmp);
+  best.init(ef, true, Visited::cmp);
+
+  DBUG_ASSERT(inout->num <= result_size);
+  for (size_t i=0; i < inout->num; i++)
+  {
+    auto node= inout->links[i];
+    Visited *v= visited.create(node, node->distance_to(target));
+    p->acc.diameter= std::max(p->acc.diameter, v->distance_to_target);
+    candidates.push(v);
+    if (threshold > NEAREST)
+      continue;
+    best.push(v);
+  }
+
+  float furthest_best= best.is_empty() ? FLT_MAX
+                       : generous_furthest(best, p->acc.diameter, generosity);
+  while (candidates.elements())
+  {
+    const Visited &cur= *candidates.pop();
+    if (cur.distance_to_target > furthest_best && best.is_full())
+      break; // All possible candidates are worse than what we have
+
+    visited.flush();
+
+    for(int l = static_cast<int>(cur.node->max_layer); l >= 0 ; --l) 
+    {
+      Neighborhood &neighbors= cur.node->neighbors[l];
+      FVectorNode **links= neighbors.links, **end= links + neighbors.num;
+      for (; links < end; links+= 8)
+      {
+        uint8_t res= visited.seen(links);
+        if (res == 0xff)
+          continue;
+
+        for (size_t i= 0; i < 8; i++)
+        {
+          if (res & (1 << i))
+            continue;
+          if (int err= links[i]->load(p->graph))
+            return err;
+          if (!best.is_full())
+          {
+            Visited *v= visited.create(links[i], links[i]->distance_to(target));
+            if (v->distance_to_target <= threshold)
+              continue;
+            p->acc.diameter= std::max(p->acc.diameter, v->distance_to_target);
+            candidates.safe_push(v);
+            best.push(v);
+            furthest_best= generous_furthest(best, p->acc.diameter, generosity);
+          }
+          else
+          {
+            Visited *v= visited.create(links[i],
+                          links[i]->distance_greater_than(target, furthest_best,
+                                                          p->mode, &p->acc));
+            if (v->distance_to_target <= threshold)
+              continue;
+            if (v->distance_to_target < furthest_best)
+            {
+              candidates.safe_push(v);
+              if (v->distance_to_target < best.top()->distance_to_target)
+              {
+                best.replace_top(v);
+                furthest_best= generous_furthest(best, p->acc.diameter, generosity);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if (ef > 1 && visited.count > est_size)
+  {
+    double ef_power= std::log(visited.count/est_heuristic) / std::log(ef);
+    p->acc.ef_power= std::max(p->acc.ef_power, ef_power);
+  }
+
+  while (best.elements() > result_size)
+    best.pop();
+
+  inout->num= best.elements();
+  for (FVectorNode **links= inout->links + inout->num; best.elements();)
+    *--links= best.pop()->node;
+
+  return 0;
+}
 
 int mhnsw_insert(TABLE *table, KEY *keyinfo)
 {
@@ -1567,16 +1671,7 @@ int mhnsw_read_first(TABLE *table, KEY *keyinfo, Item *dist, ulonglong limit)
 
   MHNSW_param p(ctx, graph, candidates.links[0]->max_layer);
 
-  for (; p.layer > 0; p.layer--)
-  {
-    if (int err= search_layer(&p, target, NEAREST, 1, &candidates, false))
-    {
-      graph->file->ha_rnd_end();
-      return err;
-    }
-  }
-
-  if (int err= search_layer(&p, target, NEAREST, static_cast<uint>(limit),
+  if (int err= search_all_layers(&p, target, NEAREST, static_cast<uint>(limit),
                             &candidates, false))
   {
     graph->file->ha_rnd_end();
